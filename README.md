@@ -100,28 +100,30 @@
 
 ## 技术栈
 
-- FastAPI
-- PostgreSQL
-- Redis
+- Next.js 14 + React + TypeScript（临床看板工作台 & 自定义 SVG 图标）
+- FastAPI + Pydantic
+- PostgreSQL（`ecg_ro` 只读查询角色隔离 + `sqlglot` AST 只读 SQL 守卫）
+- Redis（异步任务队列 & 状态追踪，支持本地文件回退）
 - Docker Compose
 - Ollama（`qwen3:14b`、`qwen3-embedding:0.6b`）
-- Pandas / Parquet artifacts
+- Pandas / Parquet artifacts + `matplotlib` 波形/统计可视化
 - pytest + GitHub Actions
 
 ## 仓库结构
 
 ```text
-services/api/        FastAPI 接口、agent 编排、路由与测试
+frontend/            Next.js 临床科研工作台（异步任务轮询、可信核验徽章、图库、SQL 审计面板）
+services/api/        FastAPI 接口、agent 编排、SQL AST 护栏、Redis 队列与测试
 pipelines/           ECG 数据流程与报告生成逻辑
-evals/               gold questions、agent tests、评测脚本与检查器
+evals/               gold questions、agent tests、消融与评测脚本
 knowledge_base/      模板、QC 规则、特征定义、安全策略等知识库文档
-scripts/             数据导入、manifest 构建、模式切换、辅助脚本
+scripts/             数据导入、manifest 构建、Worker、模式切换与辅助脚本
 config/              schema 白名单与配置
 ```
 
 ## 快速开始
 
-### 1. 启动服务
+### 1. 启动后端与基础服务
 
 ```powershell
 docker compose up --build -d
@@ -133,32 +135,50 @@ docker compose up --build -d
 curl http://127.0.0.1:8000/health
 ```
 
-### 3. 打开界面
+### 3. 启动 Next.js 前端工作台
 
-- Cohort UI：`http://127.0.0.1:8000/ui/`
-- Agent UI：`http://127.0.0.1:8000/ui/agent`
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+打开 `http://127.0.0.1:3000` 即可使用新版工作台（若在后端配置 `UI_NEXT_ENABLED=1`、`UI_NEXT_ORIGIN=http://127.0.0.1:3000`，访问 `http://127.0.0.1:8000/ui/*` 也会自动跳转到新版界面；旧静态页保留在 `http://127.0.0.1:8000/ui-legacy/`）。
 
 ## 示例问题
 
 - `入院 6 小时 K>5.5 的患者，ECG mean_hr 与 RR std 的总体分布是什么？`
 - `比较胺碘酮用药前24小时和后24小时ECG特征`
+- `请统计数据库中各性别 (gender) 的患者人数及平均年龄 (anchor_age)。`
 - `AF患者住院期间的ECG风险分层`
 
 ## 界面与结果示例
 
-### 1. Agent 问答页：高钾问题
+### 1. 科研工作台总览：高钾队列分析与拒答护栏
 
-展示自然语言问题、`plan.json`、step 日志和 artifacts 列表。
+左侧展示近期任务与实时越权拦截记录（`AGENT_REJECTED`），顶部展示在线状态（`Redis + ecg_ro 在线`）、Trust Telemetry 可信核验条（`数值校验 3/3 行通过 · 0 幻觉`、`RAG 过滤: 保留 5/5`）以及结构化 Markdown 结论。
 
-![Agent 问答页-高钾](docs/images/agent-ui-hyperkalemia.png)
+![Agent 工作台-高钾](docs/images/agent-ui-hyperkalemia.png)
 
-### 2. Agent 问答页：药物前后窗分析
+### 2. 科研工作台：5,000 条记录胺碘酮 24h 前后窗分析
 
-展示药物暴露问题如何被解析成前后窗分析流程，并输出报告与图表。
+展示 3,234 名患者、5,000 条 ECG 记录的用药前后 24 小时分析结果与可溯源关键指标（`min_p_value = 4.1482e-11`、`diff_mean = -11.1081`）。
 
-![Agent 问答页-胺碘酮前后窗](docs/images/agent-ui-amiodarone-prepost.png)
+![Agent 工作台-胺碘酮前后窗](docs/images/agent-ui-amiodarone-prepost.png)
 
-### 3. 结果图示例：前后窗心率分布
+### 3. 临床分析图表画廊与 12 导联质控波形
+
+`/runs/[runId]` 复现报告页支持点击大图查看心率分布、QTc / RR Std 箱线图以及 12 导联 ECG QC 波形图。
+
+![临床分析图表画廊](docs/images/agent-ui-plots-gallery.png)
+
+### 4. 执行流水线与 SQL AST 只读安全审计
+
+展示 `run_sql` 工具调用轨迹、`ecg_ro Read-Only · AST Verified` 校验徽章、SQL SHA-256 摘要以及受限聚合查询结果。
+
+![SQL AST 只读安全审计](docs/images/agent-ui-sql-audit.png)
+
+### 5. 结果图示例：前后窗心率分布
 
 展示药物暴露前后窗口的 ECG 心率分布对比。
 
