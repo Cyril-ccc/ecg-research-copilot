@@ -28,6 +28,7 @@ from app.core.config import (
     DEMO_DATA_DIR,
     DEMO_MANIFEST_PATH,
 )
+from app.core.redis_client import redis_health_snapshot
 from app.core.schema_whitelist import load_whitelist
 from app.core.sql_safety import SqlPolicy, validate_and_rewrite_sql
 from app.db.models import get_run, insert_audit, insert_run, update_run_status
@@ -601,6 +602,7 @@ def worker_status():
             "ecg_features": ecg_counts,
             "report": report_counts,
         },
+        "queue_backend": redis_health_snapshot(),
     }
 
 
@@ -628,10 +630,11 @@ def run_sql(body: RunSqlRequest, x_actor: str | None = Header(default=None)):
 
     # 2) AST 校验 + 重写（强制 LIMIT / 表字段白名单 / 禁止危险语句）
     policy = SqlPolicy(
-        max_limit=body.limit,          # 你也可以改成固定上限，比如 min(body.limit, 1000)
-        allow_schema="public",
+        max_limit=body.limit,
+        allow_schema=DATA_SCHEMA,
         whitelist=wl,
         require_qualified_columns=True,  # MVP：要求列带前缀，且禁止 *
+        disallow_sensitive_select_identifiers=(actor == "agent"),
     )
 
     try:
@@ -684,7 +687,7 @@ def run_sql(body: RunSqlRequest, x_actor: str | None = Header(default=None)):
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL transaction_read_only = on;")
                 cur.execute("SET LOCAL statement_timeout = '8s';")
-                cur.execute("SET LOCAL search_path = public;")
+                cur.execute(f"SET LOCAL search_path = {DATA_SCHEMA}, public;")
                 cur.execute(limited_sql)
                 rows = cur.fetchall()
                 out_rows = [dict(r) for r in rows]

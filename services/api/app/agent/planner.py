@@ -16,6 +16,12 @@ LOGGER = logging.getLogger("api.agent.planner")
 
 DEFAULT_OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:14b")
+DEFAULT_PLANNER_PROVIDER = os.getenv("PLANNER_PROVIDER", "ollama")
+DEFAULT_PLANNER_BASE_URL = os.getenv("PLANNER_BASE_URL", "")
+DEFAULT_PLANNER_MODEL = os.getenv("PLANNER_MODEL", "")
+DEFAULT_PLANNER_API_KEY = os.getenv("PLANNER_API_KEY", "")
+DEFAULT_PLANNER_API_PATH = os.getenv("PLANNER_API_PATH", "/v1/chat/completions")
+DEFAULT_PLANNER_REQUEST_TIMEOUT_SEC = float(os.getenv("PLANNER_REQUEST_TIMEOUT_SEC", "30"))
 DEFAULT_FEATURE_VERSION = "v1.0-agent"
 DEFAULT_ARTIFACT_SUMMARY = "cohort_summary.json"
 
@@ -75,14 +81,30 @@ class Planner:
         registry: ToolRegistry,
         ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL,
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
-        request_timeout_sec: float = 30.0,
+        planner_provider: str = DEFAULT_PLANNER_PROVIDER,
+        planner_base_url: str = DEFAULT_PLANNER_BASE_URL,
+        planner_model: str = DEFAULT_PLANNER_MODEL,
+        planner_api_key: str = DEFAULT_PLANNER_API_KEY,
+        planner_api_path: str = DEFAULT_PLANNER_API_PATH,
+        request_timeout_sec: float = DEFAULT_PLANNER_REQUEST_TIMEOUT_SEC,
         llm_generate: Callable[[str], str] | None = None,
     ) -> None:
         self.registry = registry
         self.ollama_base_url = ollama_base_url.rstrip("/")
         self.ollama_model = ollama_model
+        self.planner_provider = str(planner_provider or "ollama").strip().lower()
+        self.planner_base_url = str(planner_base_url or "").strip().rstrip("/")
+        self.planner_model = str(planner_model or ollama_model).strip()
+        self.planner_api_key = str(planner_api_key or "").strip()
+        api_path = str(planner_api_path or "/v1/chat/completions").strip()
+        self.planner_api_path = api_path if api_path else "/v1/chat/completions"
         self.request_timeout_sec = max(1.0, float(request_timeout_sec))
         self._llm_generate = llm_generate
+        self.last_planning_meta: dict[str, Any] = {
+            "planner_mode": "unknown",
+            "attempts": 0,
+            "repaired": False,
+        }
 
     def create_plan(
         self,
@@ -117,25 +139,161 @@ class Planner:
                 )
                 response_text = self._generate(prompt)
                 plan_obj = self._parse_json_only(response_text)
+                was_direct = self._is_direct_valid_plan(
+                    plan_obj=plan_obj,
+                    allowed_tools=allowed_tools,
+                    question=question_txt,
+                    caller_constraints=constraints_obj,
+                )
                 repaired_obj = self._repair_plan_payload(
                     plan_obj=plan_obj,
                     question=question_txt,
                     constraints=constraints_obj,
                     allowed_tools=allowed_tools,
                 )
+                planner_mode = "llm_direct" if was_direct else "llm_repaired"
+                self._apply_planner_mode_to_steps(repaired_obj["steps"], planner_mode=planner_mode)
                 plan = ResearchPlan.model_validate(repaired_obj)
                 plan.ensure_tools_whitelisted(allowed_tools)
+                self.last_planning_meta = {
+                    "planner_mode": planner_mode,
+                    "attempts": attempt + 1,
+                    "repaired": not was_direct,
+                    "tools": [s.tool for s in plan.steps],
+                }
                 return plan
             except Exception as exc:  # noqa: BLE001
                 last_err = str(exc)
                 LOGGER.warning("planner_attempt_failed attempt=%d err=%s", attempt + 1, exc)
 
         LOGGER.warning("planner_fallback_to_template_mode reason=%s", last_err)
-        return self._fallback_plan(
+        fallback_plan = self._fallback_plan(
             question=question_txt,
             constraints=constraints_obj,
             allowed_tools=allowed_tools,
         )
+        self.last_planning_meta = {
+            "planner_mode": "template_fallback",
+            "attempts": 2,
+            "repaired": True,
+            "fallback_reason": last_err,
+            "tools": [s.tool for s in fallback_plan.steps],
+        }
+        return fallback_plan
+
+    def repair_sql_step(
+        self,
+        *,
+        question: str,
+        failed_sql: str,
+        error_message: str,
+        limit: int,
+    ) -> str:
+        """Ask the LLM once to repair a failed read-only SQL query using AST error feedback."""
+        prompt = (
+            "You are repairing a read-only PostgreSQL query that failed AST/safety validation.\n"
+            "Return ONLY a JSON object: {\"sql\": \"SELECT ...\"}\n"
+            "Rules:\n"
+            "- Only single SELECT statement, NO semicolons, NO SELECT *.\n"
+            "- Every column MUST be table-alias qualified (e.g. SELECT p.gender, COUNT(*) AS cnt FROM patients p GROUP BY p.gender).\n"
+            "- Do NOT select raw subject_id, hadm_id, or record_id; use aggregates (COUNT/AVG/MIN/MAX).\n"
+            f"- Include LIMIT <= {int(limit)}.\n\n"
+            f"Question: {question}\n"
+            f"Failed SQL: {failed_sql}\n"
+            f"Validation error: {error_message}\n"
+        )
+        sql_schema = {
+            "type": "object",
+            "properties": {"sql": {"type": "string"}},
+            "required": ["sql"],
+        }
+        raw = self._generate(prompt, json_schema=sql_schema)
+        obj = self._parse_json_only(raw)
+        sql = str(obj.get("sql", "")).strip()
+        if not sql:
+            raise ValueError("repaired SQL is empty")
+        return sql
+
+    @staticmethod
+    def _apply_planner_mode_to_steps(steps: list[dict[str, Any]], *, planner_mode: str) -> None:
+        for step in steps:
+            if step.get("tool") == "generate_report":
+                cfg = step.setdefault("args", {}).setdefault("config", {})
+                params = cfg.setdefault("params", {})
+                params["planner_mode"] = planner_mode
+
+    def _is_direct_valid_plan(
+        self,
+        *,
+        plan_obj: dict[str, Any],
+        allowed_tools: set[str],
+        question: str,
+        caller_constraints: PlanConstraints | None = None,
+    ) -> bool:
+        try:
+            candidate = ResearchPlan.model_validate(plan_obj)
+            candidate.ensure_tools_whitelisted(allowed_tools)
+        except Exception:  # noqa: BLE001
+            return False
+
+        if caller_constraints is not None:
+            if candidate.constraints.max_records_per_run > caller_constraints.max_records_per_run:
+                return False
+            if caller_constraints.no_raw_text_export and not candidate.constraints.no_raw_text_export:
+                return False
+        max_allowed_records = min(
+            5000,
+            int(
+                caller_constraints.max_records_per_run
+                if caller_constraints is not None
+                else candidate.constraints.max_records_per_run
+            ),
+        )
+
+        steps = candidate.steps
+        if not steps:
+            return False
+        tools = [s.tool for s in steps]
+        if tools == ["run_sql"]:
+            sql_txt = str(steps[0].args.get("sql", "")).strip()
+            return bool(sql_txt) and self._detect_locked_template(question) is None
+
+        if "build_cohort" not in tools or "generate_report" not in tools:
+            return False
+        intent_locked = self._detect_locked_template(question)
+        for step in steps:
+            if step.tool == "build_cohort":
+                tmpl = str(step.args.get("template_name", "")).strip()
+                if tmpl not in COHORT_TEMPLATE_NAMES:
+                    return False
+                if intent_locked is not None and tmpl != intent_locked:
+                    return False
+                if not isinstance(step.args.get("params"), dict):
+                    return False
+                if str(step.args.get("run_id", "")).strip() != "$RUN_ID":
+                    return False
+                step_limit = self._to_int(step.args.get("limit"), default=max_allowed_records + 1)
+                if step_limit > max_allowed_records:
+                    return False
+            elif step.tool == "extract_ecg_features":
+                rids = step.args.get("record_ids")
+                if not isinstance(rids, list) or not rids:
+                    return False
+                if str(step.args.get("run_id", "")).strip() != "$RUN_ID":
+                    return False
+                e_params = step.args.get("params") if isinstance(step.args.get("params"), dict) else {}
+                e_limit = self._to_int(e_params.get("limit"), default=max_allowed_records + 1)
+                if e_limit > max_allowed_records:
+                    return False
+            elif step.tool == "generate_report":
+                if str(step.args.get("run_id", "")).strip() != "$RUN_ID":
+                    return False
+            elif step.tool == "read_artifact_summary":
+                if not str(step.args.get("artifact_name", "")).strip():
+                    return False
+                if str(step.args.get("run_id", "")).strip() != "$RUN_ID":
+                    return False
+        return True
 
     def create_plan_json(
         self,
@@ -158,23 +316,129 @@ class Planner:
             return PlanConstraints()
         return PlanConstraints.model_validate(value)
 
-    def _generate(self, prompt: str) -> str:
+    def _generate(self, prompt: str, *, json_schema: dict[str, Any] | None = None) -> str:
         if self._llm_generate is not None:
             return str(self._llm_generate(prompt))
 
+        if self.planner_provider in {"", "ollama"}:
+            return self._generate_with_ollama(prompt, json_schema=json_schema)
+        if self.planner_provider in {"openai", "openai-compatible", "openai_compatible"}:
+            return self._generate_with_openai_compatible(prompt)
+
+        raise ValueError(f"unsupported planner provider: {self.planner_provider}")
+
+    def _generate_with_ollama(
+        self,
+        prompt: str,
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> str:
         url = f"{self.ollama_base_url}/api/generate"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.ollama_model,
             "prompt": prompt,
             "stream": False,
-            "format": "json",
+            "think": False,
+            "format": json_schema if json_schema is not None else ResearchPlan.model_json_schema(),
+            "options": {"temperature": 0},
         }
         response = requests.post(url, json=payload, timeout=self.request_timeout_sec)
+        if response.status_code >= 400:
+            payload["format"] = "json"
+            payload.pop("think", None)
+            response = requests.post(url, json=payload, timeout=self.request_timeout_sec)
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict) or "response" not in body:
             raise ValueError("ollama response missing 'response' field")
         return str(body["response"])
+
+    def _generate_with_openai_compatible(self, prompt: str) -> str:
+        if not self.planner_base_url:
+            raise ValueError("planner base url is required for openai-compatible provider")
+        if not self.planner_model:
+            raise ValueError("planner model is required for openai-compatible provider")
+
+        url = self._planner_request_url()
+        headers = {"Content-Type": "application/json"}
+        if self.planner_api_key:
+            headers["Authorization"] = f"Bearer {self.planner_api_key}"
+
+        payload = {
+            "model": self.planner_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a clinical research planner. Return only a single JSON object.",
+                },
+                {
+                    "role": "user",
+                    "content": prompt,
+                },
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+
+        response = requests.post(url, json=payload, headers=headers, timeout=self.request_timeout_sec)
+        if response.status_code >= 400 and "response_format" in response.text.lower():
+            payload.pop("response_format", None)
+            response = requests.post(url, json=payload, headers=headers, timeout=self.request_timeout_sec)
+        response.raise_for_status()
+
+        body = response.json()
+        content = self._extract_openai_compatible_content(body)
+        if not content:
+            raise ValueError("openai-compatible response missing content")
+        return content
+
+    def _planner_request_url(self) -> str:
+        base_url = self.planner_base_url.rstrip("/")
+        if base_url.endswith("/chat/completions") or base_url.endswith("/responses"):
+            return base_url
+
+        api_path = self.planner_api_path
+        if not api_path.startswith("/"):
+            api_path = f"/{api_path}"
+        return f"{base_url}{api_path}"
+
+    @staticmethod
+    def _extract_openai_compatible_content(body: Any) -> str:
+        if not isinstance(body, dict):
+            raise ValueError("openai-compatible response must be a JSON object")
+
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("openai-compatible response missing choices")
+
+        first = choices[0]
+        if not isinstance(first, dict):
+            raise ValueError("openai-compatible choice must be an object")
+
+        text = first.get("text")
+        if isinstance(text, str) and text.strip():
+            return text
+
+        message = first.get("message")
+        if not isinstance(message, dict):
+            raise ValueError("openai-compatible response missing message content")
+
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                text_value = item.get("text")
+                if isinstance(text_value, str) and text_value.strip():
+                    parts.append(text_value)
+            if parts:
+                return "\n".join(parts)
+
+        raise ValueError("openai-compatible response content must be string or text parts")
 
     @staticmethod
     def _parse_json_only(text: str) -> dict[str, Any]:
@@ -234,6 +498,10 @@ For each tool, required args are:
 - extract_ecg_features: run_id, record_ids, params
 - generate_report: run_id, config
 - read_artifact_summary: run_id, artifact_name
+{('- run_sql: sql, limit, run_id (ONLY for pure aggregate DB summary/demographic queries that do NOT involve ECG waveforms/QC/reports/cohort templates; SQL must use table aliases, no SELECT *, no raw subject_id/hadm_id/record_id columns)' if 'run_sql' in allowed_tools else '')}
+
+Workflow rule:
+- Always prefer the 4-step ECG workflow (build_cohort -> extract_ecg_features -> generate_report -> read_artifact_summary) whenever the question mentions ECG, heart rate, RR, QC, report, plots, hyperkalemia/potassium, diagnosis/AF/STEMI/HF, or medication exposure.
 
 Token rules:
 - Use run_id as literal token \"$RUN_ID\".
@@ -312,15 +580,17 @@ Knowledge snippets (only source):
         if not isinstance(raw_constraints, dict):
             return fallback
 
+        raw_max = self._to_int(
+            raw_constraints.get("max_records_per_run"),
+            default=fallback.max_records_per_run,
+        )
+        clamped_max = max(1, min(int(fallback.max_records_per_run), int(raw_max)))
+        raw_no_raw = raw_constraints.get("no_raw_text_export", fallback.no_raw_text_export)
+        enforced_no_raw = bool(fallback.no_raw_text_export) or bool(raw_no_raw)
+
         merged = {
-            "max_records_per_run": raw_constraints.get(
-                "max_records_per_run",
-                fallback.max_records_per_run,
-            ),
-            "no_raw_text_export": raw_constraints.get(
-                "no_raw_text_export",
-                fallback.no_raw_text_export,
-            ),
+            "max_records_per_run": clamped_max,
+            "no_raw_text_export": enforced_no_raw,
         }
         try:
             return PlanConstraints.model_validate(merged)
@@ -340,6 +610,7 @@ Knowledge snippets (only source):
         max_records = min(5000, int(constraints.max_records_per_run))
 
         staged: dict[str, dict[str, Any]] = {}
+        accepted_raw_tools = 0
         for raw_step in steps:
             if not isinstance(raw_step, dict):
                 continue
@@ -354,6 +625,7 @@ Knowledge snippets (only source):
             if tool not in allowed_tools:
                 continue
 
+            accepted_raw_tools += 1
             repaired_args = self._repair_step_args(
                 tool=tool,
                 args=args,
@@ -365,6 +637,16 @@ Knowledge snippets (only source):
             )
             if tool not in staged:
                 staged[tool] = {"tool": tool, "args": repaired_args}
+
+        if steps and accepted_raw_tools == 0:
+            raise ValueError("all proposed tools were outside the allowed whitelist")
+
+        if (
+            list(staged.keys()) == ["run_sql"]
+            and intent_locked_template is None
+            and not self._question_requires_ecg_pipeline(question)
+        ):
+            return [staged["run_sql"]]
 
         if "build_cohort" in allowed_tools and "build_cohort" not in staged:
             staged["build_cohort"] = {
@@ -455,7 +737,33 @@ Knowledge snippets (only source):
             )
         if tool == "read_artifact_summary":
             return self._repair_read_artifact_args(args=args)
+        if tool == "run_sql":
+            return self._repair_run_sql_args(args=args, max_records=max_records)
         return dict(args)
+
+    @staticmethod
+    def _repair_run_sql_args(*, args: dict[str, Any], max_records: int) -> dict[str, Any]:
+        sql = str(args.get("sql", "")).strip()
+        if not sql:
+            raise ValueError("run_sql step requires non-empty sql")
+        try:
+            limit = int(args.get("limit", min(200, max_records)))
+        except (TypeError, ValueError):
+            limit = min(200, max_records)
+        if limit <= 0:
+            limit = min(200, max_records)
+        limit = min(limit, max_records, 1000)
+        run_id = str(args.get("run_id", "")).strip() or "$RUN_ID"
+        return {"sql": sql, "limit": limit, "run_id": run_id}
+
+    @staticmethod
+    def _question_requires_ecg_pipeline(question: str) -> bool:
+        q_raw = str(question or "")
+        q_lower = q_raw.lower()
+        return any(
+            tok in q_lower or tok in q_raw
+            for tok in ("ecg", "心电", "qc", "质控", "心率", "mean_hr", "rr_std", "qtc", "report", "报告", "图表", "plot")
+        )
 
     def _repair_build_cohort_args(
         self,
@@ -533,7 +841,7 @@ Knowledge snippets (only source):
 
         run_id = str(out.get("run_id", "")).strip() or "$RUN_ID"
         limit = self._to_int(out.get("limit"), default=max_records)
-        limit = max(1, min(5000, limit))
+        limit = max(1, min(max_records, limit))
 
         return {
             "template_name": template_name,
@@ -602,7 +910,7 @@ Knowledge snippets (only source):
 
         raw_params = config.get("params")
         params = dict(raw_params) if isinstance(raw_params, dict) else {}
-        params.setdefault("planner_mode", "plan_repair")
+        params.setdefault("planner_mode", "llm_repaired")
         if template_name:
             if force_template_name:
                 params["template_name"] = template_name

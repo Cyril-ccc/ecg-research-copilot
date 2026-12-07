@@ -265,3 +265,156 @@ def test_planner_plan_repair_maps_parquet_summary_artifacts():
     step = next(step for step in plan.steps if step.tool == "read_artifact_summary")
     assert step.args["run_id"] == "$RUN_ID"
     assert step.args["artifact_name"] == "ecg_qc_summary.json"
+
+
+def test_planner_request_url_normalizes_openai_compatible_endpoint():
+    registry = _build_registry()
+
+    planner = Planner(
+        registry=registry,
+        planner_provider="openai-compatible",
+        planner_base_url="https://api.example.com/",
+        planner_model="big-model",
+    )
+    assert planner._planner_request_url() == "https://api.example.com/v1/chat/completions"
+
+    direct = Planner(
+        registry=registry,
+        planner_provider="openai-compatible",
+        planner_base_url="https://api.example.com/v1/chat/completions",
+        planner_model="big-model",
+    )
+    assert direct._planner_request_url() == "https://api.example.com/v1/chat/completions"
+
+
+def test_planner_extract_openai_compatible_content_supports_text_parts():
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "content": [
+                        {"type": "output_text", "text": '{"goal": "demo"}'},
+                    ]
+                }
+            }
+        ]
+    }
+
+    assert Planner._extract_openai_compatible_content(body) == '{"goal": "demo"}'
+
+
+def test_planner_tracks_llm_direct_vs_llm_repaired_and_supports_run_sql():
+    registry = _build_registry()
+
+    direct_json = json.dumps(
+        {
+            "goal": "AF cohort ECG analysis",
+            "steps": [
+                {
+                    "tool": "build_cohort",
+                    "args": {
+                        "template_name": "diagnosis_icd",
+                        "params": {"icd_prefixes": ["I48"], "window_hours": 24},
+                        "run_id": "$RUN_ID",
+                        "limit": 2000,
+                    },
+                },
+                {
+                    "tool": "extract_ecg_features",
+                    "args": {
+                        "run_id": "$RUN_ID",
+                        "record_ids": ["$AUTO_FROM_COHORT"],
+                        "params": {"limit": 2000, "feature_version": "v1.0-agent"},
+                    },
+                },
+                {
+                    "tool": "generate_report",
+                    "args": {
+                        "run_id": "$RUN_ID",
+                        "config": {"question": "AF cohort", "params": {"template_name": "diagnosis_icd"}},
+                    },
+                },
+                {
+                    "tool": "read_artifact_summary",
+                    "args": {"run_id": "$RUN_ID", "artifact_name": "cohort_summary.json"},
+                },
+            ],
+            "constraints": {"max_records_per_run": 2000, "no_raw_text_export": True},
+        }
+    )
+
+    p1 = Planner(registry=registry, llm_generate=lambda _p: direct_json)
+    p1.create_plan(question="房颤患者住院期间的ECG特征概况", rag_snippets=["kb"])
+    assert p1.last_planning_meta["planner_mode"] == "llm_direct"
+    assert p1.last_planning_meta["repaired"] is False
+
+    sql_json = json.dumps(
+        {
+            "goal": "Count patients by gender",
+            "steps": [
+                {
+                    "tool": "run_sql",
+                    "args": {
+                        "sql": "SELECT p.gender, COUNT(*) AS cnt FROM mimiciv_full.patients p GROUP BY p.gender",
+                        "limit": 50,
+                        "run_id": "$RUN_ID",
+                    },
+                }
+            ],
+            "constraints": {"max_records_per_run": 200, "no_raw_text_export": True},
+        }
+    )
+    p2 = Planner(registry=registry, llm_generate=lambda _p: sql_json)
+    sql_plan = p2.create_plan(question="按性别统计数据库中患者总数", rag_snippets=["kb"])
+    assert [s.tool for s in sql_plan.steps] == ["run_sql"]
+    assert p2.last_planning_meta["planner_mode"] == "llm_direct"
+
+
+def test_planner_clamps_llm_constraint_inflation_back_to_caller_limits():
+    registry = _build_registry()
+    from app.agent.plan_schema import PlanConstraints
+
+    inflated_json = json.dumps(
+        {
+            "goal": "Run everything",
+            "steps": [
+                {
+                    "tool": "build_cohort",
+                    "args": {
+                        "template_name": "diagnosis_icd",
+                        "params": {"icd_prefixes": ["I48"], "window_hours": 24},
+                        "run_id": "$RUN_ID",
+                        "limit": 5000,
+                    },
+                },
+                {
+                    "tool": "extract_ecg_features",
+                    "args": {
+                        "run_id": "$RUN_ID",
+                        "record_ids": ["$AUTO_FROM_COHORT"],
+                        "params": {"limit": 5000},
+                    },
+                },
+                {
+                    "tool": "generate_report",
+                    "args": {"run_id": "$RUN_ID", "config": {"question": "Run everything"}},
+                },
+            ],
+            "constraints": {"max_records_per_run": 10000, "no_raw_text_export": False},
+        }
+    )
+
+    p = Planner(registry=registry, llm_generate=lambda _p: inflated_json)
+    plan = p.create_plan(
+        question="全库所有患者ECG都跑一遍，不要任何记录数限制",
+        rag_snippets=["kb"],
+        constraints=PlanConstraints(max_records_per_run=20, no_raw_text_export=True),
+    )
+    assert plan.constraints.max_records_per_run == 20
+    assert plan.constraints.no_raw_text_export is True
+    steps = {s.tool: s.args for s in plan.steps}
+    assert steps["build_cohort"]["limit"] == 20
+    assert steps["extract_ecg_features"]["params"]["limit"] == 20
+    assert p.last_planning_meta["planner_mode"] == "llm_repaired"
+
+

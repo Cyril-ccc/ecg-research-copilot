@@ -17,7 +17,7 @@ services:
   redis:
     image: redis:7
     ports:
-      - "6379:6379"
+      - "${REDIS_HOST_PORT:-6380}:6379"
 
   api:
     build:
@@ -26,7 +26,10 @@ services:
       ARTIFACTS_DIR: /storage/artifacts
       DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
       META_DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
-      DATA_DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
+      DATA_DATABASE_URL: "${DATA_DATABASE_URL:-postgresql://ecg:ecg@db:5432/ecg}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      QUEUE_BACKEND: "${QUEUE_BACKEND:-auto}"
+      AGENT_ASYNC_WORKER: "${AGENT_ASYNC_WORKER:-0}"
       SCHEMA_WHITELIST_PATH: /config/schema_whitelist.yaml
       DATA_SCHEMA: "${DATA_SCHEMA:-mimiciv}"
       DEMO_DATA_DIR: "${ECG_DATA_DIR:-/data/mimic-iv-ecg-demo-diagnostic-electrocardiogram-matched-subset-demo-0.1}"
@@ -34,6 +37,21 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: qwen3:14b
       OLLAMA_EMBEDDING_MODEL: qwen3-embedding:0.6b
+      PLANNER_PROVIDER: "${PLANNER_PROVIDER:-ollama}"
+      PLANNER_BASE_URL: "${PLANNER_BASE_URL:-}"
+      PLANNER_MODEL: "${PLANNER_MODEL:-}"
+      PLANNER_API_KEY: "${PLANNER_API_KEY:-}"
+      PLANNER_API_PATH: "${PLANNER_API_PATH:-/v1/chat/completions}"
+      PLANNER_REQUEST_TIMEOUT_SEC: "${PLANNER_REQUEST_TIMEOUT_SEC:-30}"
+      ANSWER_SYNTHESIS_ENABLED: "${ANSWER_SYNTHESIS_ENABLED:-0}"
+      ANSWER_SYNTHESIS_PROVIDER: "${ANSWER_SYNTHESIS_PROVIDER:-}"
+      ANSWER_SYNTHESIS_BASE_URL: "${ANSWER_SYNTHESIS_BASE_URL:-}"
+      ANSWER_SYNTHESIS_MODEL: "${ANSWER_SYNTHESIS_MODEL:-}"
+      ANSWER_SYNTHESIS_API_KEY: "${ANSWER_SYNTHESIS_API_KEY:-}"
+      ANSWER_SYNTHESIS_API_PATH: "${ANSWER_SYNTHESIS_API_PATH:-/v1/chat/completions}"
+      ANSWER_SYNTHESIS_REQUEST_TIMEOUT_SEC: "${ANSWER_SYNTHESIS_REQUEST_TIMEOUT_SEC:-30}"
+      UI_NEXT_ENABLED: "${UI_NEXT_ENABLED:-0}"
+      UI_NEXT_ORIGIN: "${UI_NEXT_ORIGIN:-http://127.0.0.1:3000}"
     volumes:
       - ./storage:/storage
       - "${MIMIC_DATA_HOST_DIR:-./data}:/data:ro"
@@ -52,7 +70,10 @@ services:
       ARTIFACTS_DIR: /storage/artifacts
       DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
       META_DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
-      DATA_DATABASE_URL: postgresql://ecg:ecg@db:5432/ecg
+      DATA_DATABASE_URL: "${DATA_DATABASE_URL:-postgresql://ecg:ecg@db:5432/ecg}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      QUEUE_BACKEND: "${QUEUE_BACKEND:-auto}"
+      AGENT_ASYNC_WORKER: "${AGENT_ASYNC_WORKER:-0}"
       SCHEMA_WHITELIST_PATH: /config/schema_whitelist.yaml
       DATA_SCHEMA: "${DATA_SCHEMA:-mimiciv}"
       DEMO_DATA_DIR: "${ECG_DATA_DIR:-/data/mimic-iv-ecg-demo-diagnostic-electrocardiogram-matched-subset-demo-0.1}"
@@ -60,6 +81,11 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: qwen3:14b
       OLLAMA_EMBEDDING_MODEL: qwen3-embedding:0.6b
+      PLANNER_PROVIDER: "${PLANNER_PROVIDER:-ollama}"
+      PLANNER_BASE_URL: "${PLANNER_BASE_URL:-}"
+      PLANNER_MODEL: "${PLANNER_MODEL:-}"
+      PLANNER_API_KEY: "${PLANNER_API_KEY:-}"
+      PLANNER_API_PATH: "${PLANNER_API_PATH:-/v1/chat/completions}"
     volumes:
       - ./storage:/storage
       - "${MIMIC_DATA_HOST_DIR:-./data}:/data:ro"
@@ -86,3 +112,5 @@ services:
 
 volumes:
   pgdata:
+
+

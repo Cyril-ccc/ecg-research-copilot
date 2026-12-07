@@ -10,6 +10,23 @@ FORBIDDEN_RAW = re.compile(
     re.IGNORECASE,
 )
 
+FORBIDDEN_FUNCTIONS = {
+    "pg_sleep",
+    "dblink",
+    "dblink_exec",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "lo_import",
+    "lo_export",
+    "set_config",
+    "current_setting",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+}
+
+SENSITIVE_IDENTIFIER_COLUMNS = {"subject_id", "hadm_id", "record_id"}
+
 MAX_LIMIT_DEFAULT = 5000
 
 
@@ -20,6 +37,7 @@ class SqlPolicy:
     # whitelist: {"public": {"table": {"col1","col2"}}}
     whitelist: dict[str, dict[str, set[str]]] | None = None
     require_qualified_columns: bool = True  # MVP：要求列都带表/别名前缀（更好做字段白名单）
+    disallow_sensitive_select_identifiers: bool = False
 
 
 def _build_alias_map(tree: exp.Expression) -> dict[str, str]:
@@ -42,6 +60,21 @@ def _get_table_schema(t: exp.Table, default_schema: str) -> tuple[str, str]:
     return str(schema), t.name
 
 
+def _ensure_no_sensitive_select_identifiers(tree: exp.Expression) -> None:
+    """Reject raw patient/admission/ECG ID projection in SELECT clauses unless aggregated."""
+    for sel in tree.find_all(exp.Select):
+        for proj in sel.expressions:
+            target = proj.this if isinstance(proj, exp.Alias) else proj
+            # Allow aggregates like COUNT(p.subject_id) or COUNT(DISTINCT p.subject_id)
+            if any(True for _ in target.find_all(exp.AggFunc)):
+                continue
+            for col in target.find_all(exp.Column):
+                if col.name.lower() in SENSITIVE_IDENTIFIER_COLUMNS:
+                    raise ValueError(
+                        f"raw identifier projection not allowed in agent SQL: {col.name}"
+                    )
+
+
 def validate_and_rewrite_sql(sql: str, policy: SqlPolicy) -> tuple[str, dict[str, Any]]:
     s = sql.strip()
     if not s:
@@ -60,9 +93,28 @@ def validate_and_rewrite_sql(sql: str, policy: SqlPolicy) -> tuple[str, dict[str
     tree = parsed[0]
 
     # 禁止任何非 SELECT 类节点（多一道防线）
-    forbidden_nodes = (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop, exp.Alter, exp.Copy, exp.Command)
+    forbidden_nodes = (
+        exp.Insert,
+        exp.Update,
+        exp.Delete,
+        exp.Create,
+        exp.Drop,
+        exp.Alter,
+        exp.Copy,
+        exp.Command,
+        exp.Into,
+    )
     if any(True for _ in tree.find_all(forbidden_nodes)):
         raise ValueError("only SELECT queries are allowed")
+
+    for fn in tree.find_all(exp.Func):
+        fn_name = (str(getattr(fn, "name", "") or "") or str(fn.sql_name() or "")).strip().lower()
+        if fn_name in FORBIDDEN_FUNCTIONS:
+            raise ValueError(f"forbidden SQL function: {fn_name}")
+
+    for star in tree.find_all(exp.Star):
+        if not isinstance(star.parent, exp.Count):
+            raise ValueError("star (*) is not allowed; select explicit columns")
 
     # 顶层必须是 query（SELECT/UNION/CTE->SELECT 等）
     if not isinstance(tree, exp.Expression):
@@ -100,6 +152,9 @@ def validate_and_rewrite_sql(sql: str, policy: SqlPolicy) -> tuple[str, dict[str
         allowed_cols = wl.get(schema, {}).get(table_ref, set())
         if col_name not in allowed_cols:
             raise ValueError(f"column not allowed: {schema}.{table_ref}.{col_name}")
+
+    if policy.disallow_sensitive_select_identifiers:
+        _ensure_no_sensitive_select_identifiers(tree)
 
     # 强制 LIMIT（无则加；超上限则改）
     # sqlglot 对 limit 的表示可能在不同 query 结构上略有差异；MVP 用字符串层面追加/替换也可

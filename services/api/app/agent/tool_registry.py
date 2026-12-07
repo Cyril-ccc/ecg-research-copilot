@@ -80,6 +80,7 @@ class ExtractEcgFeaturesOutput(BaseModel):
     job_id: str
     queue_status: str
     queued_at: str
+    execution_mode: str = "in_process"
 
 
 class GenerateReportInput(BaseModel):

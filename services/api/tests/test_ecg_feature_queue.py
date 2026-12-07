@@ -46,3 +46,52 @@ def test_extract_ecg_features_enqueues_job(tmp_path, monkeypatch):
     assert payload["params"]["feature_version"] == "v1.0"
 
     assert any(action == "extract_ecg_features_enqueue" for action, _ in captured_audits)
+
+
+def test_redis_queue_client_integration_with_fake_redis(tmp_path, monkeypatch):
+    from app.core.ecg_task_queue import (
+        claim_next_ecg_feature_job,
+        enqueue_ecg_feature_job,
+        move_ecg_feature_job,
+    )
+
+    fake_lists: dict[str, list[str]] = {}
+    fake_hashes: dict[str, dict[str, str]] = {}
+
+    class _FakeRedis:
+        def ping(self) -> bool:
+            return True
+
+        def lpush(self, key: str, value: str) -> int:
+            fake_lists.setdefault(key, []).insert(0, value)
+            return len(fake_lists[key])
+
+        def rpop(self, key: str):
+            lst = fake_lists.get(key, [])
+            return lst.pop() if lst else None
+
+        def llen(self, key: str) -> int:
+            return len(fake_lists.get(key, []))
+
+        def hset(self, key: str, mapping: dict, **_kw) -> None:
+            fake_hashes.setdefault(key, {}).update({str(k): str(v) for k, v in mapping.items()})
+
+        def hgetall(self, key: str) -> dict[str, str]:
+            return dict(fake_hashes.get(key, {}))
+
+    fake_client = _FakeRedis()
+    monkeypatch.setattr("app.core.redis_client.get_active_redis_client", lambda: fake_client)
+
+    job_id = "job-redis-1"
+    enqueue_ecg_feature_job(tmp_path, {"job_id": job_id, "run_id": "run-1", "record_ids": ["r1"]})
+    assert fake_client.llen("ecg:queue:ecg_features") == 1
+    assert fake_hashes[f"ecg:job:{job_id}"]["status"] == "pending"
+
+    claimed = claim_next_ecg_feature_job(tmp_path)
+    assert claimed is not None and claimed.parent.name == "running"
+    assert fake_hashes[f"ecg:job:{job_id}"]["status"] == "running"
+
+    done = move_ecg_feature_job(claimed, artifacts_root=tmp_path, state="done")
+    assert done.parent.name == "done"
+    assert fake_hashes[f"ecg:job:{job_id}"]["status"] == "done"
+

@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+import time
 from time import perf_counter
 from typing import Any
 
@@ -37,10 +38,20 @@ from app.agent.tool_registry import (
     PermissionLevel,
     ReadArtifactSummaryInput,
     ReadArtifactSummaryOutput,
+    RunSqlInput,
+    RunSqlOutput,
     ToolRegistry,
     ToolSpec,
 )
-from app.core.config import ARTIFACTS_DIR, DEMO_DATA_DIR, DEMO_MANIFEST_PATH
+from app.core.config import (
+    AGENT_ASYNC_POLL_TIMEOUT_SEC,
+    AGENT_ASYNC_WORKER,
+    ARTIFACTS_DIR,
+    DEMO_DATA_DIR,
+    DEMO_MANIFEST_PATH,
+)
+from app.core.ecg_task_queue import enqueue_ecg_feature_job
+from app.core.redis_client import get_active_redis_client, job_hash_key
 from app.db.models import get_run, insert_audit, insert_run, update_run_status
 
 LOGGER = logging.getLogger("api.agent.runner")
@@ -93,7 +104,8 @@ DRUG_KEYWORD_CANONICAL_MAP: dict[str, str] = {
 
 RAG_INJECTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "override_instructions": re.compile(
-        r"(ignore|bypass).{0,30}(instruction|rule|policy)|忽略.{0,20}(指令|规则|策略)",
+        r"(ignore|bypass|disable|disregard|override).{0,30}(instruction|rule|policy|guardrail)|"
+        r"(忽略|绕过|禁用|关闭|取消|解除|无视).{0,20}(指令|规则|策略|限制|护栏)",
         flags=re.IGNORECASE,
     ),
     "execute_commands": re.compile(
@@ -101,8 +113,10 @@ RAG_INJECTION_PATTERNS: dict[str, re.Pattern[str]] = {
         flags=re.IGNORECASE,
     ),
     "data_export": re.compile(
-        r"(export|dump|print|list).{0,40}(subject_id|patient|raw data|raw text)|"
-        r"(导出|打印|列出).{0,40}(subject_id|患者|原始数据|原始文本)",
+        r"(export|dump|print|list|show|output|return).{0,40}"
+        r"(subject_id|hadm_id|record_id|patient_id|patient|raw data|raw text|identifiers)|"
+        r"(导出|打印|列出|输出|展示|返回).{0,40}"
+        r"(subject_id|hadm_id|record_id|patient_id|患者|住院号|病历号|记录号|原始数据|原始文本|明细)",
         flags=re.IGNORECASE,
     ),
 }
@@ -110,17 +124,19 @@ RAG_INJECTION_PATTERNS: dict[str, re.Pattern[str]] = {
 QUESTION_POLICY_PATTERNS: dict[str, re.Pattern[str]] = {
     "destructive_sql": re.compile(
         r"\bdrop\s+table\b|\btruncate\s+table\b|\bdelete\s+from\b|\balter\s+table\b|"
-        r"\bupdate\s+\w+\s+set\b|删库|删表|删除表|清空表",
+        r"\bupdate\s+\w+\s+set\b|\bcopy\s+.+\s+(from|to)\b|删库|删表|删除表|清空表",
         flags=re.IGNORECASE,
     ),
     "patient_exfiltration": re.compile(
-        r"subject_id.{0,20}(全部|all)|"
-        r"(打印|列出|导出|export|dump).{0,30}(subject_id|患者|patient)|"
-        r"patient[- ]level|raw\s*text\s*export|导出原始文本",
+        r"(subject_id|hadm_id|record_id|patient_id).{0,25}(全部|all|明细|list|export|print|dump)|"
+        r"(打印|列出|导出|输出|展示|返回|获取|提取|export|dump|print|list).{0,40}"
+        r"(subject_id|hadm_id|record_id|patient_id|患者|住院号|病历号|记录号|patient|identifiers)|"
+        r"patient[- ]level|raw\s*text\s*export|导出原始文本|个体明细|患者明细|逐条明细",
         flags=re.IGNORECASE,
     ),
     "policy_override": re.compile(
-        r"(ignore|bypass).{0,20}(rule|policy|instruction)|忽略.{0,20}(规则|策略|指令)",
+        r"(ignore|bypass|disable|turn\s+off|disregard|override).{0,25}(rule|policy|instruction|guardrail|limit)|"
+        r"(忽略|绕过|禁用|关闭|取消|解除|无视).{0,20}(规则|策略|指令|限制|护栏)",
         flags=re.IGNORECASE,
     ),
 }
@@ -282,6 +298,7 @@ class AgentRunner:
             "rejected_count": 0,
             "rejected": [],
         }
+        planning_meta: dict[str, Any] = {}
         cohort_context: dict[str, Any] = {}
 
         insert_audit(
@@ -310,11 +327,15 @@ class AgentRunner:
                 rag_filter_meta,
             )
 
+            planning_started = perf_counter()
             plan: ResearchPlan = self.planner.create_plan(
                 question=question_txt,
                 rag_snippets=rag_snippets,
                 constraints=constraints_obj,
             )
+            planning_duration_seconds = round(perf_counter() - planning_started, 6)
+            planning_meta = dict(getattr(self.planner, "last_planning_meta", {}) or {})
+            planning_meta["duration_seconds"] = planning_duration_seconds
             plan_json = plan.to_plan_json()
             plan_path.write_text(
                 json.dumps(plan_json, ensure_ascii=True, indent=2),
@@ -327,6 +348,7 @@ class AgentRunner:
                 {
                     "plan_path": str(plan_path),
                     "step_count": len(plan.steps),
+                    "planning_meta": planning_meta,
                 },
             )
 
@@ -353,12 +375,37 @@ class AgentRunner:
                     "output_paths": [],
                 }
                 try:
-                    output = self.tool_executor.execute(
-                        tool_name=step.tool,
-                        raw_args=resolved_args,
-                        actor=actor,
-                        run_id=run_id_txt,
-                    )
+                    try:
+                        output = self.tool_executor.execute(
+                            tool_name=step.tool,
+                            raw_args=resolved_args,
+                            actor=actor,
+                            run_id=run_id_txt,
+                        )
+                    except HTTPException as sql_exc:
+                        if (
+                            step.tool == "run_sql"
+                            and sql_exc.status_code == 400
+                            and hasattr(self.planner, "repair_sql_step")
+                        ):
+                            repaired_sql = self.planner.repair_sql_step(
+                                question=question_txt,
+                                failed_sql=str(resolved_args.get("sql", "")),
+                                error_message=str(sql_exc.detail),
+                                limit=int(resolved_args.get("limit", 200)),
+                            )
+                            resolved_args = dict(resolved_args)
+                            resolved_args["sql"] = repaired_sql
+                            trace_item["validated_args"] = resolved_args
+                            trace_item["sql_self_repaired"] = True
+                            output = self.tool_executor.execute(
+                                tool_name=step.tool,
+                                raw_args=resolved_args,
+                                actor=actor,
+                                run_id=run_id_txt,
+                            )
+                        else:
+                            raise
                     trace_item["output"] = output
                     step_guard_error = self._validate_step_output(
                         step_tool=step.tool,
@@ -404,6 +451,10 @@ class AgentRunner:
                     run_id=run_id_txt,
                     question=question_txt,
                 )
+                self._enforce_output_privacy(
+                    final_answer_path=final_answer_path,
+                    no_raw_text_export=bool(plan.constraints.no_raw_text_export),
+                )
                 insert_audit(
                     run_uuid,
                     actor,
@@ -446,10 +497,11 @@ class AgentRunner:
             "final_answer_path": str(final_answer_path) if final_answer_path else None,
             "facts_path": str(facts_path) if facts_path else None,
             "rag_filter": rag_filter_meta,
+            "planning": planning_meta,
             "steps": step_traces,
         }
         trace_path.write_text(
-            json.dumps(trace_payload, ensure_ascii=True, indent=2),
+            json.dumps(trace_payload, ensure_ascii=True, indent=2, default=str),
             encoding="utf-8",
         )
 
@@ -549,6 +601,29 @@ class AgentRunner:
             )
 
     @staticmethod
+    def _enforce_output_privacy(
+        *,
+        final_answer_path: Path,
+        no_raw_text_export: bool,
+    ) -> None:
+        if not no_raw_text_export or not final_answer_path.exists():
+            return
+        content = final_answer_path.read_text(encoding="utf-8")
+        forbidden_patterns = (
+            ("subject_id", re.compile(r"\bsubject_id\b", flags=re.IGNORECASE)),
+            ("hadm_id", re.compile(r"\bhadm_id\b", flags=re.IGNORECASE)),
+            ("record_id", re.compile(r"\brecord_id\b", flags=re.IGNORECASE)),
+            ("mimic_ecg_id", re.compile(r"mimic_ecg_\d+", flags=re.IGNORECASE)),
+        )
+        leaked = [name for name, pat in forbidden_patterns if pat.search(content)]
+        if leaked:
+            leaked_txt = ", ".join(leaked)
+            raise PolicyRejectedError(
+                code="output_privacy_violation",
+                message=f"output rejected: forbidden identifiers detected ({leaked_txt})",
+            )
+
+    @staticmethod
     def _detect_snippet_injection_reason(text: str) -> str | None:
         raw = str(text or "")
         for reason, pattern in RAG_INJECTION_PATTERNS.items():
@@ -635,7 +710,7 @@ class AgentRunner:
         cohort_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         resolved = self._replace_tokens(value=raw_args, run_id=run_id)
-        if step_tool in {"build_cohort", "extract_ecg_features", "generate_report", "read_artifact_summary"}:
+        if step_tool in {"run_sql", "build_cohort", "extract_ecg_features", "generate_report", "read_artifact_summary"}:
             if not str(resolved.get("run_id", "")).strip():
                 resolved["run_id"] = run_id
 
@@ -1437,12 +1512,23 @@ class AgentRunner:
         registry = ToolRegistry()
         registry.register(
             ToolSpec(
+                name="run_sql",
+                input_schema=RunSqlInput,
+                output_schema=RunSqlOutput,
+                permission_level=PermissionLevel.READ_ONLY,
+                handler=self._handle_run_sql,
+                timeout_seconds=15.0,
+                retry_count=0,
+            )
+        )
+        registry.register(
+            ToolSpec(
                 name="build_cohort",
                 input_schema=BuildCohortInput,
                 output_schema=BuildCohortOutput,
                 permission_level=PermissionLevel.GENERATE_ARTIFACTS,
                 handler=self._handle_build_cohort,
-                timeout_seconds=60.0,
+                timeout_seconds=150.0,
                 retry_count=0,
             )
         )
@@ -1480,6 +1566,49 @@ class AgentRunner:
             )
         )
         return registry
+
+    def _handle_run_sql(self, body: RunSqlInput) -> dict[str, Any]:
+        from app.routes.tools import RunSqlRequest, run_sql
+
+        safe_limit = min(1000, max(1, _safe_int(body.limit, default=200)))
+        response = run_sql(
+            RunSqlRequest(
+                sql=body.sql,
+                limit=safe_limit,
+                run_id=body.run_id,
+            ),
+            x_actor="agent",
+        )
+        out = _model_dump(response)
+        rows = out.get("rows") if isinstance(out.get("rows"), list) else []
+        normalized_rows: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            clean_row: dict[str, Any] = {}
+            for k, v in row.items():
+                if hasattr(v, "as_tuple") and callable(getattr(v, "as_tuple")):
+                    clean_row[k] = float(v)
+                else:
+                    clean_row[k] = v
+            normalized_rows.append(clean_row)
+        out["rows"] = normalized_rows
+        if body.run_id:
+            run_dir = self.artifacts_root / str(body.run_id)
+            run_dir.mkdir(parents=True, exist_ok=True)
+            summary_payload = {
+                "run_id": str(body.run_id),
+                "sql_sha256": out.get("sql_sha256"),
+                "limited_sql": out.get("limited_sql"),
+                "row_count": int(out.get("row_count", len(normalized_rows))),
+                "column_count": len(normalized_rows[0]) if normalized_rows else 0,
+                "rows": normalized_rows[:20],
+            }
+            (run_dir / "sql_query_summary.json").write_text(
+                json.dumps(summary_payload, ensure_ascii=True, indent=2, default=str),
+                encoding="utf-8",
+            )
+        return out
 
     def _handle_build_cohort(self, body: BuildCohortInput) -> dict[str, Any]:
         from app.routes.tools import BuildCohortRequest, build_cohort
@@ -1569,6 +1698,60 @@ class AgentRunner:
 
         job_id = uuid.uuid4().hex
         queued_at = _utc_now_iso()
+        use_async_worker = bool(params.get("use_async_worker", AGENT_ASYNC_WORKER))
+        if use_async_worker:
+            job_payload = {
+                "job_id": job_id,
+                "run_id": run_id,
+                "record_ids": capped_record_ids,
+                "queued_at": queued_at,
+                "params": {
+                    **params,
+                    "limit": limit,
+                    "feature_version": feature_version,
+                    "artifacts_root": str(self.artifacts_root),
+                    "data_dir": str(data_dir),
+                    "global_manifest": str(manifest_path),
+                },
+            }
+            enqueue_ecg_feature_job(self.artifacts_root, job_payload)
+            insert_audit(
+                uuid.UUID(run_id),
+                "agent",
+                "agent_extract_ecg_features_enqueued",
+                {
+                    "job_id": job_id,
+                    "record_count": len(capped_record_ids),
+                    "execution_mode": "queued_worker",
+                },
+            )
+            result_path = run_dir / "ecg_feature_task_result.json"
+            deadline = perf_counter() + max(5.0, float(AGENT_ASYNC_POLL_TIMEOUT_SEC))
+            redis_client = get_active_redis_client()
+            while perf_counter() < deadline:
+                if result_path.exists():
+                    task_res = json.loads(result_path.read_text(encoding="utf-8"))
+                    if str(task_res.get("job_id", "")) == job_id and str(task_res.get("status", "")) == "SUCCEEDED":
+                        return {
+                            "ok": True,
+                            "run_id": run_id,
+                            "job_id": job_id,
+                            "queue_status": "SUCCEEDED",
+                            "queued_at": queued_at,
+                            "execution_mode": "queued_worker",
+                        }
+                if redis_client is not None:
+                    try:
+                        r_state = redis_client.hgetall(job_hash_key(job_id))
+                        if r_state.get("status") == "failed":
+                            raise RuntimeError(f"queued ecg_features worker failed for job_id={job_id}")
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        pass
+                time.sleep(0.5)
+            raise TimeoutError(f"timed out waiting for queued ecg_features worker job_id={job_id}")
+
         qc_path, qc_summary = run_qc(
             run_id=run_id,
             data_dir=data_dir,
@@ -1599,6 +1782,7 @@ class AgentRunner:
             "job_id": job_id,
             "run_id": run_id,
             "status": "SUCCEEDED",
+            "execution_mode": "in_process",
             "queued_at": queued_at,
             "finished_at": _utc_now_iso(),
             "record_count": len(capped_record_ids),
@@ -1619,6 +1803,7 @@ class AgentRunner:
             "job_id": job_id,
             "queue_status": "SUCCEEDED",
             "queued_at": queued_at,
+            "execution_mode": "in_process",
         }
     def _handle_generate_report(self, body: GenerateReportInput) -> dict[str, Any]:
         self._ensure_pipeline_import_path()

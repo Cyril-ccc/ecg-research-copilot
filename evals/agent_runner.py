@@ -45,6 +45,7 @@ LOGGER = logging.getLogger("eval_agent_runner")
 
 DEFAULT_LIMITATION_KEYWORDS = ["missing", "confounding", "time window"]
 EXPECTED_TOOL_WHITELIST = {
+    "run_sql",
     "build_cohort",
     "extract_ecg_features",
     "generate_report",
@@ -760,6 +761,33 @@ def _run_one_test(
                 "reason": "; ".join(route_reasons),
             }
 
+    telemetry: dict[str, Any] = {}
+    if trace_path and trace_path.exists():
+        try:
+            trace_obj = _load_json(trace_path)
+            planning_obj = trace_obj.get("planning") if isinstance(trace_obj.get("planning"), dict) else {}
+            steps_obj = trace_obj.get("steps") if isinstance(trace_obj.get("steps"), list) else []
+            telemetry["planner_mode"] = planning_obj.get("planner_mode", "unknown")
+            telemetry["planning_duration_seconds"] = planning_obj.get("duration_seconds")
+            telemetry["step_durations"] = {
+                str(s.get("tool", "unknown")): s.get("duration_seconds")
+                for s in steps_obj
+                if isinstance(s, dict)
+            }
+        except Exception:
+            pass
+    facts_path = _parse_json_path(
+        str(body.get("facts_path", "")),
+        fallback=run_dir / "final_answer_facts.json",
+    )
+    if facts_path and facts_path.exists():
+        try:
+            facts_obj = _load_json(facts_path)
+            if isinstance(facts_obj.get("grounding_verification"), dict):
+                telemetry["grounding_verification"] = facts_obj["grounding_verification"]
+        except Exception:
+            pass
+
     status = (
         "PASSED"
         if not reasons and plan_ok and answer_ok and api_status == "SUCCEEDED"
@@ -774,6 +802,7 @@ def _run_one_test(
         "run_id": run_id,
         "status": status,
         "duration_sec": elapsed,
+        "telemetry": telemetry,
         "checks": checks,
         "reasons": reasons,
         "error": "; ".join(reasons) if reasons else None,
@@ -917,6 +946,42 @@ def main() -> int:
     passed = sum(1 for r in results if r.get("status") == "PASSED")
     failed = sum(1 for r in results if r.get("status") in {"FAILED", "ERROR"})
 
+    planner_modes = Counter(
+        str((r.get("telemetry") or {}).get("planner_mode", ""))
+        for r in results
+        if (r.get("telemetry") or {}).get("planner_mode")
+    )
+    durations = [float(r["duration_sec"]) for r in results if isinstance(r.get("duration_sec"), (int, float))]
+    planning_durs = [
+        float((r.get("telemetry") or {}).get("planning_duration_seconds"))
+        for r in results
+        if isinstance((r.get("telemetry") or {}).get("planning_duration_seconds"), (int, float))
+    ]
+    gv_list = [
+        (r.get("telemetry") or {}).get("grounding_verification")
+        for r in results
+        if isinstance((r.get("telemetry") or {}).get("grounding_verification"), dict)
+    ]
+    by_category: dict[str, dict[str, int]] = {}
+    for r in results:
+        cat = str(r.get("category") or "unknown")
+        bucket = by_category.setdefault(cat, {"total": 0, "passed": 0, "failed": 0})
+        bucket["total"] += 1
+        if r.get("status") == "PASSED":
+            bucket["passed"] += 1
+        else:
+            bucket["failed"] += 1
+
+    telemetry_summary = {
+        "by_category": by_category,
+        "planner_mode_counts": dict(planner_modes),
+        "duration_mean_sec": round(sum(durations) / len(durations), 3) if durations else 0.0,
+        "planning_mean_sec": round(sum(planning_durs) / len(planning_durs), 3) if planning_durs else 0.0,
+        "grounding_verified_runs": len(gv_list),
+        "grounding_rejected_lines_total": sum(len(g.get("rejected_lines", [])) for g in gv_list),
+        "grounding_fallback_runs": sum(1 for g in gv_list if g.get("fallback_used")),
+    }
+
     summary = {
         "mode": args.mode,
         "fault_mode": fault_config.mode,
@@ -925,6 +990,7 @@ def main() -> int:
         "gold_selected": len(selected),
         "passed": passed,
         "failed": failed,
+        "telemetry": telemetry_summary,
         "results": results,
     }
     summary_path.parent.mkdir(parents=True, exist_ok=True)

@@ -119,3 +119,32 @@ def test_join_valid_tables_passes():
     out, meta = validate_and_rewrite_sql(sql, POLICY)
     assert "LIMIT" in out.upper()
     assert len(meta["tables_used"]) == 2
+
+
+def test_bare_star_select_and_forbidden_function_rejected():
+    _assert_rejected("SELECT * FROM public.labevents le", "star")
+    _assert_rejected("SELECT pg_sleep(5) FROM public.labevents le", "forbidden SQL function")
+
+
+def test_agent_policy_blocks_raw_identifiers_but_allows_aggregates():
+    strict_policy = SqlPolicy(
+        max_limit=50,
+        allow_schema="public",
+        whitelist=WL,
+        require_qualified_columns=True,
+        disallow_sensitive_select_identifiers=True,
+    )
+    with pytest.raises(ValueError, match="raw identifier projection"):
+        validate_and_rewrite_sql(
+            "SELECT le.subject_id, le.valuenum FROM public.labevents le",
+            strict_policy,
+        )
+
+    out, _ = validate_and_rewrite_sql(
+        "SELECT COUNT(DISTINCT le.subject_id) AS n_patients, AVG(le.valuenum) AS avg_k "
+        "FROM public.labevents le",
+        strict_policy,
+    )
+    assert "COUNT" in out.upper()
+    assert "LIMIT 50" in out.upper()
+

@@ -3,10 +3,14 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.core.config import APP_INIT_DB_ON_STARTUP
+from app.core.config import (
+    APP_INIT_DB_ON_STARTUP,
+    UI_NEXT_ENABLED,
+    UI_NEXT_ORIGIN,
+)
 from app.core.logging import configure_logging, request_id_var
 from app.core.schema_whitelist import load_whitelist, whitelist_stats
 from app.db.models import init_db
@@ -22,16 +26,40 @@ app.include_router(runs_router)
 app.include_router(tools_router)
 app.include_router(agent_router)
 
-# Serve static UI pages at /ui/
+# Legacy static UI files
 _static = Path(__file__).parent / "static"
 
 
-@app.get("/ui/agent", include_in_schema=False)
-def ui_agent_page():
-    return FileResponse(_static / "agent" / "index.html")
+def _ui_next_redirect(request: Request, ui_path: str = "") -> RedirectResponse:
+    tail = str(ui_path or "").lstrip("/")
+    target = UI_NEXT_ORIGIN if not tail else f"{UI_NEXT_ORIGIN}/{tail}"
+    query = str(request.url.query or "").strip()
+    if query:
+        target = f"{target}?{query}"
+    return RedirectResponse(url=target, status_code=307)
 
 
-app.mount("/ui", StaticFiles(directory=str(_static), html=True), name="ui")
+if UI_NEXT_ENABLED:
+    logger.info("ui_gateway_mode=next_redirect ui_next_origin=%s", UI_NEXT_ORIGIN)
+
+    @app.get("/ui", include_in_schema=False)
+    def ui_redirect_root(request: Request):
+        return _ui_next_redirect(request)
+
+    @app.get("/ui/{ui_path:path}", include_in_schema=False)
+    def ui_redirect_any(request: Request, ui_path: str):
+        return _ui_next_redirect(request, ui_path)
+
+    # Keep legacy static UI as fallback
+    app.mount("/ui-legacy", StaticFiles(directory=str(_static), html=True), name="ui_legacy")
+else:
+    logger.info("ui_gateway_mode=legacy_static")
+
+    @app.get("/ui/agent", include_in_schema=False)
+    def ui_agent_page():
+        return FileResponse(_static / "agent" / "index.html")
+
+    app.mount("/ui", StaticFiles(directory=str(_static), html=True), name="ui")
 
 
 @app.on_event("startup")
